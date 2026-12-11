@@ -108,6 +108,7 @@ type fakeNVMLGPU struct {
 	nvml.Device
 	migDevice       nvml.Device
 	gi              nvml.GpuInstance
+	getInstanceRet  nvml.Return
 	giProfile       nvml.GpuInstanceProfileInfo
 	setMigModeCalls []int
 	events          *[]string
@@ -125,7 +126,7 @@ func (d *fakeNVMLGPU) GetMigDeviceHandleByIndex(int) (nvml.Device, nvml.Return) 
 }
 
 func (d *fakeNVMLGPU) GetGpuInstanceById(int) (nvml.GpuInstance, nvml.Return) {
-	return d.gi, nvml.SUCCESS
+	return d.gi, d.getInstanceRet
 }
 
 func (d *fakeNVMLGPU) GetGpuInstanceProfileInfo(int) (nvml.GpuInstanceProfileInfo, nvml.Return) {
