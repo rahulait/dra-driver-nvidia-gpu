@@ -449,8 +449,7 @@ func (l deviceLib) discoverVfioDevice(gpuInfo *GpuInfo) (*AllocatableDevice, err
 }
 
 // Tear down any MIG devices that are present and don't belong to completed
-// claims. This can be improved for tearing down partial state (GI without CI,
-// for example).
+// claims, and any GPU instance left without a compute instance.
 func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) error {
 	err := l.VisitDevices(func(i int, d nvdev.Device) error {
 		ginfo, err := l.getGpuInfo(i, d)
@@ -474,6 +473,10 @@ func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) e
 			}
 		}
 
+		if err := l.destroyGpuInstancesWithoutComputeInstance(ginfo); err != nil {
+			return fmt.Errorf("error tearing down GPU instances without compute instance on GPU %d: %w", i, err)
+		}
+
 		// If no MIG device was found on this GPU, MIG mode might still be
 		// enabled. Disable it in this case.
 		if err := l.maybeDisableMigMode(ginfo.UUID, d); err != nil {
@@ -484,6 +487,62 @@ func (l deviceLib) obliterateStaleMIGDevices(expectedDeviceNames []DeviceName) e
 
 	if err != nil {
 		return fmt.Errorf("error visiting devices: %w", err)
+	}
+	return nil
+}
+
+// destroyGpuInstancesWithoutComputeInstance destroys every GPU instance on the
+// GPU that holds no compute instance. Prepare leaves one behind when it fails
+// or is interrupted between creating the GI and its CI. Such a GI has no MIG
+// device handle, so getMigDevices cannot see it, and no prepared claim can own
+// it (a prepared MIG device always has a CI). Only safe while no Prepare runs,
+// which holds for the startup teardown.
+func (l deviceLib) destroyGpuInstancesWithoutComputeInstance(gpuInfo *GpuInfo) error {
+	if !gpuInfo.migEnabled {
+		return nil
+	}
+
+	shutdown, ret := l.ensureNVML()
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("ensureNVML failed: %w", ret)
+	}
+	defer shutdown()
+
+	device, ret := l.DeviceGetHandleByUUID(gpuInfo.UUID)
+	if ret != nvml.SUCCESS {
+		return fmt.Errorf("error getting GPU device handle: %w", ret)
+	}
+
+	for i := 0; i < nvml.GPU_INSTANCE_PROFILE_COUNT; i++ {
+		giProfileInfo, ret := device.GetGpuInstanceProfileInfo(i)
+		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return fmt.Errorf("error getting GPU instance profile info for profile %d: %w", i, ret)
+		}
+
+		gis, ret := device.GetGpuInstances(&giProfileInfo)
+		// MIG mode is disabled, so no GI can exist.
+		if ret == nvml.ERROR_NOT_SUPPORTED {
+			return nil
+		}
+		if ret != nvml.SUCCESS {
+			return fmt.Errorf("error getting GPU instances for profile ID %d: %w", giProfileInfo.Id, ret)
+		}
+		for _, gi := range gis {
+			hasCI, err := gpuInstanceHasComputeInstance(gi)
+			if err != nil {
+				return err
+			}
+			if hasCI {
+				continue
+			}
+			klog.Warningf("Found GPU instance without compute instance on %s (GI profile ID %d), attempt to tear down", gpuInfo.UUID, giProfileInfo.Id)
+			if ret := gi.Destroy(); ret != nvml.SUCCESS {
+				return fmt.Errorf("error destroying GPU instance: %w", ret)
+			}
+		}
 	}
 	return nil
 }
@@ -1130,25 +1189,27 @@ func (l deviceLib) createMigDevice(migspec *MigSpec) (*MigDeviceInfo, error) {
 }
 
 // getMigDeviceUUID returns the UUID of the MIG device that corresponds to the
-// GPU instance `giID` and compute instance `ciID` on the `parent` GPU. It walks
-// the parent's MIG device handles and matches on GI/CI ID.
+// GPU instance giID and compute instance ciID on the parent GPU. If enumeration
+// finds no match, it returns any NVML errors that prevented a complete search.
 func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 	count, ret := parent.GetMaxMigDeviceCount()
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("error getting max MIG device count: %w", ret)
 	}
+	var enumerationErrors []error
 	for i := range count {
 		migHandle, ret := parent.GetMigDeviceHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			if ret != nvml.ERROR_NOT_FOUND {
-				klog.Warningf("getMigDeviceUUID: GetMigDeviceHandleByIndex(%d) failed: %v", i, ret)
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetMigDeviceHandleByIndex(%d): %w", i, ret))
 			}
-			// Slot empty or invalid.
 			continue
 		}
 		gi, ret := migHandle.GetGpuInstanceId()
 		if ret != nvml.SUCCESS {
-			klog.Warningf("getMigDeviceUUID: GetGpuInstanceId() at MIG index %d failed: %v", i, ret)
+			if ret != nvml.ERROR_NOT_FOUND {
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetGpuInstanceId() at MIG index %d: %w", i, ret))
+			}
 			continue
 		}
 		if gi != giID {
@@ -1156,7 +1217,9 @@ func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 		}
 		ci, ret := migHandle.GetComputeInstanceId()
 		if ret != nvml.SUCCESS {
-			klog.Warningf("getMigDeviceUUID: GetComputeInstanceId() at MIG index %d (GI %d) failed: %v", i, gi, ret)
+			if ret != nvml.ERROR_NOT_FOUND {
+				enumerationErrors = append(enumerationErrors, fmt.Errorf("GetComputeInstanceId() at MIG index %d (GI %d): %w", i, gi, ret))
+			}
 			continue
 		}
 		if ci != ciID {
@@ -1168,7 +1231,50 @@ func getMigDeviceUUID(parent nvml.Device, giID, ciID int) (string, error) {
 		}
 		return uuid, nil
 	}
+	if len(enumerationErrors) > 0 {
+		return "", fmt.Errorf("error enumerating MIG devices for GI %d / CI %d: %w", giID, ciID, errors.Join(enumerationErrors...))
+	}
 	return "", fmt.Errorf("no MIG device found for GI %d / CI %d", giID, ciID)
+}
+
+// resolveMigDevice verifies the recorded MIG instance. Older drivers stored the
+// parent GPU's UUID, so those entries also need a live profile and placement check.
+func (l deviceLib) resolveMigDevice(spec *MigSpec, mig *MigLiveTuple) (*MigLiveTuple, error) {
+	if mig == nil {
+		return nil, fmt.Errorf("checkpoint has no MIG instance identity")
+	}
+	parent, ret := l.DeviceGetHandleByUUID(mig.ParentUUID)
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU handle for %s: %w", mig.ParentUUID, ret)
+	}
+	uuid, err := getMigDeviceUUID(parent, mig.GIID, mig.CIID)
+	if err != nil {
+		return nil, err
+	}
+	if uuid == "" || uuid == mig.ParentUUID {
+		return nil, fmt.Errorf("no MIG UUID found for GI %d / CI %d", mig.GIID, mig.CIID)
+	}
+	if uuid == mig.MigUUID {
+		return mig, nil
+	}
+	if mig.MigUUID != mig.ParentUUID || mig.ParentUUID != spec.Parent.UUID {
+		return nil, fmt.Errorf("expected MIG UUID %q, found %q", mig.MigUUID, uuid)
+	}
+
+	gi, ret := parent.GetGpuInstanceById(mig.GIID)
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU instance %d: %w", mig.GIID, ret)
+	}
+	info, ret := gi.GetInfo()
+	if ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("get GPU instance %d info: %w", mig.GIID, ret)
+	}
+	if info.ProfileId != spec.GIProfileInfo.Id || info.Placement != spec.Placement {
+		return nil, fmt.Errorf("legacy GPU instance %d does not match requested MIG profile and placement", mig.GIID)
+	}
+	resolved := *mig
+	resolved.MigUUID = uuid
+	return &resolved, nil
 }
 
 // Select the CI profile with the highest number of multiprocessors.
@@ -1253,7 +1359,14 @@ func (l deviceLib) deleteMigDevice(miglt *MigLiveTuple) error {
 	}
 
 	// Remainder, with `gi` actually being valid.
-	ci, cires := gi.GetComputeInstanceById(ciId)
+	var ci nvml.ComputeInstance
+	cires := nvml.ERROR_NOT_FOUND
+	// CI id 0 is a valid id that NVML accepts, so ciId cannot tell whether the
+	// MIG device had a CI. MigUUID is the only identifier in the live tuple that
+	// does: it is empty for a GI whose CI was never created, so skip the lookup.
+	if miglt.MigUUID != "" {
+		ci, cires = gi.GetComputeInstanceById(ciId)
+	}
 
 	// Here we could compare the actual MIG UUID with an expected MIG UUID,
 	// to be extra sure that this we want to proceed with deletion.
@@ -1436,7 +1549,8 @@ func (l deviceLib) inspectMigProfilesAndPlacements(gpuInfo *GpuInfo, device nvde
 // `MigSpecTuple` exists. If it exists, a pointer to a corresponding
 // `MigLiveTuple` is returned. If it doesn't exist, a nil pointer is returned.
 // if an NVML API call fails along the way, a nil pointer and a non-nil error is
-// returned.
+// returned. A GPU instance without a compute instance also counts as a match;
+// its `MigLiveTuple` then has an empty MigUUID.
 func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 	var parentUUID string
 	parentPCIBusID := ms.ParentPCIBusID
@@ -1529,8 +1643,90 @@ func (l deviceLib) FindMigDevBySpec(ms *MigSpecTuple) (*MigLiveTuple, error) {
 		return &mlt, nil
 	}
 
+	// A GI whose CI was never created (e.g. CI creation failed during
+	// Prepare) has no MIG device handle, so the walk above cannot see it.
+	// Look for such a GI directly so that rollback can destroy it.
+	giId, err := findGpuInstanceBySpec(parent, ms)
+	if err != nil {
+		return nil, err
+	}
+	if giId != nil {
+		mlt := MigLiveTuple{
+			ParentMinor:    ms.ParentMinor,
+			ParentPCIBusID: parentPCIBusID,
+			ParentUUID:     parentUUID,
+			GIID:           *giId,
+		}
+		klog.V(4).Infof("FindMigDevBySpec result (GI without CI): %+v", mlt)
+		return &mlt, nil
+	}
+
 	klog.V(4).Infof("Iterated through all potential MIG devs -- no candidate found")
 	return nil, nil
+}
+
+// findGpuInstanceBySpec returns the ID of the GPU instance on `parent` that
+// matches the profile and placement in `ms`, or nil if there is none.
+func findGpuInstanceBySpec(parent nvml.Device, ms *MigSpecTuple) (*int, error) {
+	for i := 0; i < nvml.GPU_INSTANCE_PROFILE_COUNT; i++ {
+		giProfileInfo, ret := parent.GetGpuInstanceProfileInfo(i)
+		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("error getting GPU instance profile info for profile %d: %w", i, ret)
+		}
+		if int(giProfileInfo.Id) != ms.ProfileID {
+			continue
+		}
+
+		gis, ret := parent.GetGpuInstances(&giProfileInfo)
+		// MIG mode is disabled (e.g. an earlier rollback step destroyed the
+		// last GI and disabled it), so no GI can exist.
+		if ret == nvml.ERROR_NOT_SUPPORTED {
+			return nil, nil
+		}
+		if ret != nvml.SUCCESS {
+			return nil, fmt.Errorf("error getting GPU instances for profile ID %d: %w", ms.ProfileID, ret)
+		}
+		for _, gi := range gis {
+			giInfo, ret := gi.GetInfo()
+			if ret != nvml.SUCCESS {
+				return nil, fmt.Errorf("failed to get GI info: %w", ret)
+			}
+			if int(giInfo.Placement.Start) != ms.PlacementStart {
+				continue
+			}
+			giId := int(giInfo.Id)
+			return &giId, nil
+		}
+		// Each GI profile index maps to a distinct profile ID, so no later
+		// index can match ms.ProfileID.
+		return nil, nil
+	}
+	return nil, nil
+}
+
+// gpuInstanceHasComputeInstance reports whether `gi` holds any compute
+// instance, of any profile.
+func gpuInstanceHasComputeInstance(gi nvml.GpuInstance) (bool, error) {
+	for i := 0; i < nvml.COMPUTE_INSTANCE_PROFILE_COUNT; i++ {
+		ciProfileInfo, ret := gi.GetComputeInstanceProfileInfo(i, nvml.COMPUTE_INSTANCE_ENGINE_PROFILE_SHARED)
+		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
+			continue
+		}
+		if ret != nvml.SUCCESS {
+			return false, fmt.Errorf("error getting compute instance profile info for profile %d: %w", i, ret)
+		}
+		cis, ret := gi.GetComputeInstances(&ciProfileInfo)
+		if ret != nvml.SUCCESS {
+			return false, fmt.Errorf("error getting compute instances for profile ID %d: %w", ciProfileInfo.Id, ret)
+		}
+		if len(cis) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (l deviceLib) getGpuInfoByMinor(minor GPUMinor) (*GpuInfo, error) {

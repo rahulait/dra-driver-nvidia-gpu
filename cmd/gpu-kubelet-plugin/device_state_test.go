@@ -1123,6 +1123,195 @@ func TestGpuInfosFromPreparedClaim(t *testing.T) {
 	require.Equal(t, []*GpuInfo{gpuInfo, vfioParent}, got)
 }
 
+func TestCELFabricPartitionPin(t *testing.T) {
+	for expression, want := range map[string]bool{
+		`device.attributes["gpu.nvidia.com"].partition2 == 6`:                                                      true,
+		`device.attributes["gpu.nvidia.com"].type == "gpu" && device.attributes["gpu.nvidia.com"].partition2 == 6`: true,
+		`device.attributes['gpu.nvidia.com'].partition8==1`:                                                        true,
+		`device.attributes["gpu.nvidia.com"]["partition4"] == 2`:                                                   true,
+		`6 == device.attributes["gpu.nvidia.com"].partition2`:                                                      true,
+		"device.attributes[\"gpu.nvidia.com\"]\n  .partition2 == 6":                                                true,
+		`device.attributes["gpu.nvidia.com"].partition2 != 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition2 >= 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition0 == 6`:                                                      false,
+		`device.attributes["gpu.nvidia.com"].partition2x == 6`:                                                     false,
+		`device.attributes["gpu.nvidia.com"].partition == 6`:                                                       false,
+		`device.attributes["other.driver.com"].partition2 == 6`:                                                    false,
+		`device.attributes["gpu.nvidia.com"].gpuModuleID in [6, 8]`:                                                false,
+		`device.attributes["gpu.nvidia.com"].partition2 == device.attributes["gpu.nvidia.com"].partition4`:         false,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			require.Equal(t, want, celFabricPartitionPin.MatchString(expression))
+		})
+	}
+}
+
+func TestFabricPartitionRequested(t *testing.T) {
+	partition2 := resourceapi.FullyQualifiedName(DriverName + "/partition2")
+	pinSelectors := []resourceapi.DeviceSelector{
+		{CEL: &resourceapi.CELDeviceSelector{Expression: `device.attributes["gpu.nvidia.com"].type == "gpu"`}},
+		{CEL: &resourceapi.CELDeviceSelector{Expression: `device.attributes["gpu.nvidia.com"].partition2 == 6`}},
+	}
+	exactly := func(name string, selectors []resourceapi.DeviceSelector) resourceapi.DeviceRequest {
+		return resourceapi.DeviceRequest{Name: name, Exactly: &resourceapi.ExactDeviceRequest{Selectors: selectors}}
+	}
+	for name, tc := range map[string]struct {
+		constraints    []resourceapi.DeviceConstraint
+		deviceRequests []resourceapi.DeviceRequest
+		// requests names the request of each full-GPU or VFIO result.
+		requests     []string
+		extraResults bool
+		want         bool
+		wantError    bool
+	}{
+		"CEL selector pins request": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("gpus", pinSelectors)},
+			requests:       []string{"gpus", "gpus"},
+			want:           true,
+		},
+		"CEL selector pins every request": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", pinSelectors), exactly("b", pinSelectors)},
+			requests:       []string{"a", "b"},
+			want:           true,
+		},
+		"CEL selector pins subrequest": {
+			deviceRequests: []resourceapi.DeviceRequest{{
+				Name: "gpus",
+				FirstAvailable: []resourceapi.DeviceSubRequest{
+					{Name: "small", Selectors: pinSelectors[:1]},
+					{Name: "large", Selectors: pinSelectors},
+				},
+			}},
+			requests: []string{"gpus/large", "gpus/large"},
+			want:     true,
+		},
+		"CEL selector pins other subrequest": {
+			deviceRequests: []resourceapi.DeviceRequest{{
+				Name: "gpus",
+				FirstAvailable: []resourceapi.DeviceSubRequest{
+					{Name: "small", Selectors: pinSelectors[:1]},
+					{Name: "large", Selectors: pinSelectors},
+				},
+			}},
+			requests: []string{"gpus/small"},
+		},
+		"CEL selector without partition pin": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("gpus", pinSelectors[:1])},
+			requests:       []string{"gpus"},
+		},
+		"CEL selector pins some requests": {
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", pinSelectors), exactly("b", pinSelectors[:1])},
+			requests:       []string{"a", "b"},
+			wantError:      true,
+		},
+		"constraint and CEL selector on different requests": {
+			constraints:    []resourceapi.DeviceConstraint{{Requests: []string{"a"}, MatchAttribute: &partition2}},
+			deviceRequests: []resourceapi.DeviceRequest{exactly("a", nil), exactly("b", pinSelectors)},
+			requests:       []string{"a", "b"},
+			wantError:      true,
+		},
+		"no constraints": {
+			requests: []string{"gpus"},
+		},
+		"non-partition matchAttribute": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/productName"))}},
+			requests:    []string{"gpus"},
+		},
+		"partition attribute of another driver": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName("other.driver.com/partition2"))}},
+			requests:    []string{"gpus"},
+		},
+		"partition prefix without size": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/partition"))}},
+			requests:    []string{"gpus"},
+		},
+		"distinctAttribute on partition": {
+			constraints: []resourceapi.DeviceConstraint{{DistinctAttribute: &partition2}},
+			requests:    []string{"gpus"},
+		},
+		"partition constraint on named request": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus", "gpus"},
+			want:        true,
+		},
+		"partition constraint on all requests": {
+			constraints: []resourceapi.DeviceConstraint{{MatchAttribute: &partition2}},
+			requests:    []string{"a", "b"},
+			want:        true,
+		},
+		"main request covers subrequest": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/large", "gpus/large"},
+			want:        true,
+		},
+		"named subrequest": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus/large"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/large"},
+			want:        true,
+		},
+		"other subrequest not covered": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"gpus/large"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus/small"},
+		},
+		"partition constraint on another request only": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"other"}, MatchAttribute: &partition2}},
+			requests:    []string{"gpus"},
+		},
+		"partition constraint covers some requests": {
+			constraints: []resourceapi.DeviceConstraint{{Requests: []string{"a"}, MatchAttribute: &partition2}},
+			requests:    []string{"a", "b"},
+			wantError:   true,
+		},
+		"one constraint covers all despite a partial one": {
+			constraints: []resourceapi.DeviceConstraint{
+				{Requests: []string{"a"}, MatchAttribute: &partition2},
+				{Requests: []string{"a", "b"}, MatchAttribute: ptr.To(resourceapi.FullyQualifiedName(DriverName + "/partition4"))},
+			},
+			requests: []string{"a", "b"},
+			want:     true,
+		},
+		"unconstrained MIG and other driver results are ignored": {
+			constraints:  []resourceapi.DeviceConstraint{{Requests: []string{"gpus"}, MatchAttribute: &partition2}},
+			requests:     []string{"gpus"},
+			extraResults: true,
+			want:         true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			allocatables := AllocatableDevices{"mig-0": &AllocatableDevice{MigStatic: &MigDeviceInfo{}}}
+			var results []resourceapi.DeviceRequestAllocationResult
+			for i, request := range tc.requests {
+				device := fmt.Sprintf("gpu-%d", i)
+				if i%2 == 1 {
+					device = fmt.Sprintf("vfio-%d", i)
+					allocatables[device] = &AllocatableDevice{Vfio: &VfioDeviceInfo{parent: &GpuInfo{}}}
+				} else {
+					allocatables[device] = &AllocatableDevice{Gpu: &GpuInfo{}}
+				}
+				results = append(results, resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: request, Device: device})
+			}
+			if tc.extraResults {
+				results = append(results,
+					resourceapi.DeviceRequestAllocationResult{Driver: DriverName, Request: "mig", Device: "mig-0"},
+					resourceapi.DeviceRequestAllocationResult{Driver: "other.driver.com", Request: "other", Device: "gpu-0"},
+				)
+			}
+			state := &DeviceState{perGPUAllocatable: &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{"0000:00:00.0": allocatables}}}
+			claim := &resourceapi.ResourceClaim{
+				Spec:   resourceapi.ResourceClaimSpec{Devices: resourceapi.DeviceClaim{Requests: tc.deviceRequests, Constraints: tc.constraints}},
+				Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{Results: results}}},
+			}
+			got, err := state.fabricPartitionRequested(claim)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestMatchesDeviceType(t *testing.T) {
 	gpu := &AllocatableDevice{Gpu: &GpuInfo{}}
 	mig := &AllocatableDevice{MigStatic: &MigDeviceInfo{}}
@@ -1348,6 +1537,80 @@ func TestDestroyUnknownMIGDevicesIgnoresOtherDrivers(t *testing.T) {
 	}
 }
 
+// Startup garbage collection must also reach a GI left without a CI (and so
+// without a MIG device handle), e.g. after the plugin crashed between GI and
+// CI creation.
+func TestDestroyUnknownMIGDevicesGPUInstanceWithoutComputeInstance(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	const live = "gpu-0-mig-1g5gb-19-2"
+
+	tests := map[string]struct {
+		hasCI       bool
+		checkpoint  *Checkpoint
+		wantDestroy bool
+	}{
+		"orphan GI with no CI and an empty checkpoint is destroyed": {
+			checkpoint:  &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{}}},
+			wantDestroy: true,
+		},
+		"GI with a CI held by a completed claim is kept": {
+			hasCI: true,
+			checkpoint: &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+				"completed": {
+					CheckpointState: ClaimCheckpointStatePrepareCompleted,
+					Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+						Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{
+							{Driver: DriverName, Device: live},
+						}},
+					}},
+				},
+			}}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var events []string
+			gi := &fakeNVMLGpuInstance{
+				info:                  nvml.GpuInstanceInfo{Id: 3, ProfileId: 19, Placement: nvml.GpuInstancePlacement{Start: 2, Size: 1}},
+				ciProfile:             nvml.ComputeInstanceProfileInfo{Id: 7},
+				getComputeInstanceRet: nvml.ERROR_NOT_FOUND,
+				events:                &events,
+			}
+			gpu := &fakeNVMLGPU{
+				gi:        gi,
+				giProfile: nvml.GpuInstanceProfileInfo{Id: 19},
+				events:    &events,
+			}
+			if tc.hasCI {
+				ci := &fakeNVMLComputeInstance{info: nvml.ComputeInstanceInfo{Id: 4, ProfileId: 7}, events: &events}
+				gi.ci = ci
+				gi.getComputeInstanceRet = nvml.SUCCESS
+				gi.computeInstances = map[uint32][]nvml.ComputeInstance{7: {ci}}
+				gpu.migDevice = &fakeNVMLMigDevice{giID: 3, ciID: 4, uuid: "MIG-0"}
+			}
+			parent := &GpuInfo{UUID: "GPU-0", migEnabled: true, migProfiles: []*MigProfileInfo{{profile: testMigProfile()}}}
+
+			state := newCleanupTestDeviceState(t, tc.checkpoint)
+			state.nvdevlib = &deviceLib{
+				Interface:       fakeNVMLDeviceLib{device: fakeNVDevice{uuid: parent.UUID, migEnabled: true}},
+				nvmllib:         &mockNVMLLibrary{},
+				gpuInfosByUUID:  map[string]*GpuInfo{parent.UUID: parent},
+				devhandleByUUID: map[string]nvml.Device{parent.UUID: gpu},
+			}
+
+			state.DestroyUnknownMIGDevices(t.Context())
+
+			if tc.wantDestroy {
+				require.Contains(t, events, "destroy-gi")
+			} else {
+				require.Empty(t, events)
+			}
+		})
+	}
+}
+
 // A completed claim whose allocation is missing from the checkpoint still
 // holds whatever it was prepared with, so nothing may be torn down on its
 // behalf until that can be told apart from holding nothing.
@@ -1470,6 +1733,146 @@ func TestCheckpointedClaimThatCannotBeAccountedFor(t *testing.T) {
 
 		require.NoError(t, err)
 	})
+}
+
+func TestPrepareReusesLegacyMIGCheckpoint(t *testing.T) {
+	enableDynamicMIGForTest(t)
+
+	parent := newPartTestGpu(nil, 0)
+	parent.pciBusID = "0000:01:00.0"
+	spec := newPartTestMigSpec(parent, 2, 1)
+	device := &AllocatableDevice{MigDynamic: spec}
+	prepared := newPreparedMigDevice(device.CanonicalName(), parent.UUID)
+	prepared.Mig.Concrete.ParentUUID = parent.UUID
+	prepared.Mig.Concrete.GIID = 3
+	prepared.Mig.Concrete.CIID = 4
+	allocation := &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+		Results: []resourceapi.DeviceRequestAllocationResult{{
+			Request: "mig", Driver: DriverName, Pool: "node", Device: device.CanonicalName(),
+		}},
+	}}
+	status := resourceapi.ResourceClaimStatus{Allocation: allocation}
+	v2, err := convertCheckpoint[CheckpointV2](checkpointV3Data{PreparedClaims: PreparedClaimsByUID{
+		"legacy": {
+			CheckpointState: ClaimCheckpointStatePrepareCompleted,
+			Status:          status,
+			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{prepared}}},
+		},
+	}})
+	require.NoError(t, err)
+	legacy := &Checkpoint{V2: &v2, V1: v2.ToV1()}
+	require.NoError(t, legacy.SetChecksumV1())
+	require.NoError(t, legacy.SetChecksumV2())
+	state := newCleanupTestDeviceState(t, nil)
+	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, legacyCheckpointForTest{legacy}))
+	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+		parent.pciBusID: {device.CanonicalName(): device},
+	}}
+	const liveUUID = "MIG-live"
+	gi := &fakeNVMLGpuInstance{info: nvml.GpuInstanceInfo{
+		Id: uint32(prepared.Mig.Concrete.GIID), ProfileId: spec.GIProfileInfo.Id, Placement: spec.Placement,
+	}}
+	state.nvdevlib = &deviceLib{devhandleByUUID: map[string]nvml.Device{
+		parent.UUID: &fakeNVMLGPU{
+			migDevice: &fakeNVMLMigDevice{uuid: liveUUID, giID: prepared.Mig.Concrete.GIID, ciID: prepared.Mig.Concrete.CIID},
+			gi:        gi,
+		},
+	}}
+	checkpoint, err := state.getCheckpoint(t.Context())
+	require.NoError(t, err)
+	claim := &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "shared"}, Status: status}
+	reused, err := state.resolveReusedMIGDevices(claim, checkpoint)
+	require.NoError(t, err)
+	state.cdi = &CDIHandler{}
+	devices, err := state.prepareDevices(t.Context(), claim, checkpoint, reused)
+	require.NoError(t, err)
+	require.Equal(t, []string{liveUUID}, devices.MigDeviceUUIDs())
+	require.Equal(t, parent.UUID, state.getPreparedMigDevice(checkpoint, device.CanonicalName()).Concrete.MigUUID)
+
+	gi.info.Placement.Start++
+	_, err = state.resolveReusedMIGDevices(claim, checkpoint)
+	require.ErrorContains(t, err, "does not match requested MIG profile and placement")
+}
+
+func TestPrepareRejectsStaleMIGBeforeChangingTimeSlice(t *testing.T) {
+	settings := map[featuregate.Feature]bool{
+		featuregates.DynamicMIG:          true,
+		featuregates.ConsumableShares:    true,
+		featuregates.TimeSlicingSettings: true,
+		featuregates.PassthroughSupport:  false,
+		featuregates.MPSSupport:          false,
+	}
+	previous, desired := map[string]bool{}, map[string]bool{}
+	for gate, enabled := range settings {
+		previous[string(gate)] = featuregates.Enabled(gate)
+		desired[string(gate)] = enabled
+	}
+	gates := featuregates.FeatureGates()
+	require.NoError(t, gates.SetFromMap(desired))
+	t.Cleanup(func() { require.NoError(t, gates.SetFromMap(previous)) })
+
+	full := &GpuInfo{UUID: "GPU-full", pciBusID: "0000:01:00.0"}
+	parent := &GpuInfo{UUID: "GPU-parent", pciBusID: "0000:02:00.0", minor: 1}
+	mig := &AllocatableDevice{MigDynamic: newPartTestMigSpec(parent, 0, 1)}
+	migResult := resourceapi.DeviceRequestAllocationResult{Request: "mig", Driver: DriverName, Pool: "node", Device: mig.CanonicalName()}
+	const staleUUID, liveUUID = "MIG-destroyed", "MIG-recreated"
+	preparedMIG := newPreparedMigDevice(mig.CanonicalName(), staleUUID)
+	preparedMIG.Mig.Concrete.ParentUUID = parent.UUID
+	preparedMIG.Mig.Concrete.ParentMinor = parent.minor
+	preparedMIG.Mig.Concrete.GIID = 3
+	preparedMIG.Mig.Concrete.CIID = 4
+	state := newCleanupTestDeviceState(t, &Checkpoint{V3: &CheckpointV3{PreparedClaims: PreparedClaimsByUID{
+		"old": {
+			CheckpointState: ClaimCheckpointStatePrepareCompleted,
+			Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{
+				Devices: resourceapi.DeviceAllocationResult{Results: []resourceapi.DeviceRequestAllocationResult{migResult}},
+			}},
+			PreparedDevices: PreparedDevices{{Devices: PreparedDeviceList{preparedMIG}}},
+		},
+	}}})
+	state.config = &Config{flags: &Flags{nodeName: "node", consumableShares: "unlimited"}}
+	state.perGPUAllocatable = &PerGPUAllocatableDevices{allocatablesMap: map[PCIBusID]AllocatableDevices{
+		full.pciBusID:   {full.CanonicalName(): {Gpu: full}},
+		parent.pciBusID: {mig.CanonicalName(): mig},
+	}}
+	smi := newFakeSMI(t, 0)
+	state.nvdevlib = &deviceLib{
+		nvidiaSMIPath: smi.path, driverLibraryPath: smi.libPath,
+		devhandleByUUID: map[string]nvml.Device{parent.UUID: &fakeNVMLGPU{
+			migDevice: &fakeNVMLMigDevice{uuid: liveUUID, giID: preparedMIG.Mig.Concrete.GIID, ciID: preparedMIG.Mig.Concrete.CIID},
+		}},
+	}
+	state.tsManager = NewTimeSlicingManager(state.nvdevlib)
+	cache := utilcache.NewExpiring()
+	cache.Set("commonEdits", containerEdits(), time.Minute)
+	cache.Set(full.UUID, deviceSpecs("/dev/nvidia0"), time.Minute)
+	cache.Set(parent.UUID, deviceSpecs("/dev/nvidia1"), time.Minute)
+	state.cdi = &CDIHandler{cdiRoot: t.TempDir(), specCache: cache}
+	state.localIPCManager = NewLocalIPCManager(t.TempDir(), nil)
+
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: "mixed"},
+		Status: resourceapi.ResourceClaimStatus{Allocation: &resourceapi.AllocationResult{Devices: resourceapi.DeviceAllocationResult{
+			Results: []resourceapi.DeviceRequestAllocationResult{
+				{Request: "full", Driver: DriverName, Pool: "node", Device: full.CanonicalName()},
+				migResult,
+			},
+			Config: []resourceapi.DeviceAllocationConfiguration{{
+				Source:   resourceapi.AllocationConfigSourceClaim,
+				Requests: []string{"full"},
+				DeviceConfiguration: resourceapi.DeviceConfiguration{Opaque: &resourceapi.OpaqueDeviceConfiguration{
+					Driver: DriverName, Parameters: runtime.RawExtension{Raw: []byte(`{"apiVersion":"resource.nvidia.com/v1beta1","kind":"GpuConfig","sharing":{"strategy":"TimeSlicing","timeSlicingConfig":{"interval":"Long"}}}`)},
+				}},
+			}},
+		}}},
+	}
+
+	_, err := state.Prepare(t.Context(), claim)
+	require.ErrorContains(t, err, fmt.Sprintf("expected MIG UUID %q, found %q", staleUUID, liveUUID))
+	require.Empty(t, smi.invocations(t))
+	cp, err := state.getCheckpoint(t.Context())
+	require.NoError(t, err)
+	require.NotContains(t, cp.V3.PreparedClaims, string(claim.UID))
 }
 
 func TestUnprepareDevicesTimeSliceReset(t *testing.T) {

@@ -23,10 +23,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	cperrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 	"k8s.io/mount-utils"
 	"k8s.io/utils/ptr"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
@@ -47,6 +46,8 @@ import (
 	"github.com/sirupsen/logrus"
 
 	configapi "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager"
+	cperrors "sigs.k8s.io/dra-driver-nvidia-gpu/internal/checkpointmanager/errors"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/common"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/internal/lookup/root"
 	"sigs.k8s.io/dra-driver-nvidia-gpu/pkg/bootid"
@@ -379,6 +380,14 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 		return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
 	}
 
+	var reusedMIGDevices map[DeviceName]*MigLiveTuple
+	if featuregates.Enabled(featuregates.DynamicMIG) {
+		reusedMIGDevices, err = s.resolveReusedMIGDevices(claim, cp)
+		if err != nil {
+			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
+		}
+	}
+
 	if featuregates.Enabled(featuregates.MPSSupport) {
 		if err := s.validateMpsClaim(claim); err != nil {
 			return nil, fmt.Errorf("unable to prepare claim %v: %w", claimUID, err)
@@ -410,7 +419,7 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	tprep0 := time.Now()
-	preparedDevices, err := s.prepareDevices(ctx, claim, cp)
+	preparedDevices, err := s.prepareDevices(ctx, claim, cp, reusedMIGDevices)
 	klog.V(6).Infof("t_prep_core %.3f s (claim %s)", time.Since(tprep0).Seconds(), ResourceClaimToString(claim))
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare devices: %w", err)
@@ -548,14 +557,12 @@ func (s *DeviceState) DestroyUnknownMIGDevices(ctx context.Context) {
 }
 
 // Unprepare returns true when cleanup removes a Dynamic MIG XID taint and the
-// caller must republish the ResourceSlice.
+// caller must republish the ResourceSlice, including after a directory sync error.
 // TODO: May be replace this bool with a general resource-change result if Unprepare
 // starts reporting other changes that require republishing.
 func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.NamespacedObject) (bool, error) {
 	s.Lock()
-	// Deferred first so that it runs after Unlock: a taint cleared by
-	// unprepareDevices is reported once, after Unprepare finishes, even when
-	// a later step fails.
+	// Run after Unlock so health watchers can read the updated state.
 	defer s.notifyTaintsChanged()
 	defer s.Unlock()
 	klog.V(6).Infof("Unprepare() for claim '%s'", claimRef.String())
@@ -576,14 +583,14 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 		return false, nil
 	}
 
-	var taintRemoved bool
+	var destroyedMIGDevices []DeviceName
 	switch pc.CheckpointState {
 	case ClaimCheckpointStatePrepareStarted:
 		if err := s.unpreparePartiallyPreparedClaim(ctx, claimUID, pc, checkpoint); err != nil {
 			return false, fmt.Errorf("failed to unprepare partially prepared claim %s: %w", claimRef.String(), err)
 		}
 	case ClaimCheckpointStatePrepareCompleted:
-		taintRemoved, err = s.unprepareDevices(ctx, claimUID, pc.PreparedDevices, checkpoint)
+		destroyedMIGDevices, err = s.unprepareDevices(ctx, claimUID, pc.PreparedDevices, checkpoint)
 		if err != nil {
 			return false, fmt.Errorf("failed to unprepare devices for claim %s: %w", claimRef.String(), err)
 		}
@@ -653,9 +660,20 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimRef kubeletplugin.Name
 	// PreparedClaims map.
 	err = s.deleteClaimFromCheckpoint(ctx, claimRef)
 	if err != nil {
-		return false, fmt.Errorf("error deleting claim from checkpoint: %w", err)
+		err = fmt.Errorf("error deleting claim from checkpoint: %w", err)
+		if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); !replaced {
+			return false, err
+		}
 	}
-	return taintRemoved, nil
+	// Keep the taints until readers can no longer discover the destroyed MIG
+	// instances through this claim's checkpoint entry.
+	var taintRemoved bool
+	for _, name := range destroyedMIGDevices {
+		if s.clearDynamicMIGXIDTaint(name) {
+			taintRemoved = true
+		}
+	}
+	return taintRemoved, err
 }
 
 // Rollback previously partially prepared claim.
@@ -894,10 +912,11 @@ func (s *DeviceState) createCheckpoint(ctx context.Context, cp *Checkpoint) erro
 	klog.V(7).Info("acquired cplock (createCheckpoint)")
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
 	klog.V(7).Info("create cp: done")
-	if err != nil {
-		return err
+	if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); replaced {
+		// Startup returns before reconciling the new checkpoint on this path.
+		syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	}
-	return nil
+	return err
 }
 
 func (s *DeviceState) getCheckpoint(ctx context.Context) (*Checkpoint, error) {
@@ -921,7 +940,7 @@ func (s *DeviceState) getCheckpointForBoot(ctx context.Context, currentBootID st
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFileBasename, reader); err != nil {
 		if errors.Is(err, errV3Checksum) {
 			klog.Errorf("checkpoint failed checksum verification: %v", err)
-		} else if errors.Is(err, cperrors.CorruptCheckpointError{}) {
+		} else if errors.Is(err, cperrors.ErrCorruptCheckpoint) {
 			logCheckpointDiff(s.config.DriverPluginPath(), &checkpoint.Checkpoint)
 		}
 		return nil, err
@@ -932,14 +951,14 @@ func (s *DeviceState) getCheckpointForBoot(ctx context.Context, currentBootID st
 }
 
 // logCheckpointDiff is invoked when GetCheckpoint returns
-// CorruptCheckpointError: the on-disk JSON deserialized cleanly but the
+// ErrCorruptCheckpoint: the on-disk JSON deserialized cleanly but the
 // checksum recomputed at verification time disagrees with the one encoded in
 // the file. The typical cause is a backward-incompatible field addition
 // somewhere in the checkpoint type graph (see issue 1080). Emit a unified diff
 // between the on-disk bytes and what the current binary would re-marshal, so an
 // operator can spot the offending fields immediately.
 func logCheckpointDiff(driverPluginPath string, deserialized *Checkpoint) {
-	ondisk, rerr := os.ReadFile(filepath.Join(driverPluginPath, DriverPluginCheckpointFileBasename))
+	ondisk, rerr := checkpointmanager.ReadCheckpointFile(driverPluginPath, DriverPluginCheckpointFileBasename)
 	remarshaled, merr := json.Marshal(deserialized)
 	if rerr != nil || merr != nil {
 		klog.Errorf("checkpoint failed checksum verification; diagnostic dump unavailable (readErr=%v, marshalErr=%v)", rerr, merr)
@@ -993,11 +1012,13 @@ func (s *DeviceState) updateCheckpoint(ctx context.Context, mutate func(*Checkpo
 	mutate(cp)
 
 	err = s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFileBasename, cp)
+	if _, replaced := errors.AsType[*cperrors.CheckpointReplacedError](err); err == nil || replaced {
+		syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
+	}
 	if err != nil {
 		return fmt.Errorf("unable to create checkpoint: %w", err)
 	}
 	klog.V(6).Infof("t_checkpoint_update_total %.3f s", time.Since(tucp0).Seconds())
-	syncPreparedDevicesGaugeFromCheckpoint(s.config.flags.nodeName, cp)
 	return nil
 }
 
@@ -1062,7 +1083,7 @@ func (s *DeviceState) validateAdminAccessRequest(claim *resourceapi.ResourceClai
 	return nil
 }
 
-func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim, cp *Checkpoint) (PreparedDevices, error) {
+func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim, cp *Checkpoint, reusedMIGDevices map[DeviceName]*MigLiveTuple) (PreparedDevices, error) {
 	if claim.Status.Allocation == nil {
 		return nil, fmt.Errorf("claim not yet allocated")
 	}
@@ -1188,9 +1209,9 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 				}
 			case MigDynamicDeviceType:
 				migspec := allocatableDevice.MigDynamic
-				if existingMig := s.getPreparedMigDevice(cp, device.DeviceName); existingMig != nil {
+				if existingMig := reusedMIGDevices[device.DeviceName]; existingMig != nil {
 					preparedDevice.Mig = &PreparedMigDevice{
-						Concrete: existingMig.Concrete,
+						Concrete: existingMig,
 						Device:   device,
 					}
 				} else {
@@ -1230,15 +1251,17 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 	return preparedDevices, nil
 }
 
-func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, devices PreparedDevices, checkpoint *Checkpoint) (bool, error) {
+// unprepareDevices returns the Dynamic MIG instances it tore down. The caller
+// can clear their taints once the claim's removal from the checkpoint is visible.
+func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, devices PreparedDevices, checkpoint *Checkpoint) ([]DeviceName, error) {
 	klog.V(6).Infof("Unpreparing claim '%s', previously prepared devices from checkpoint: %v", claimUID, devices.GetDeviceNames())
-	var taintRemoved bool
+	var destroyedMIGDevices []DeviceName
 	for _, group := range devices {
 		// Unconfigure the vfio-pci devices.
 		if featuregates.Enabled(featuregates.PassthroughSupport) && s.nvdevlib.IsVfioEnabled() {
 			err := s.unprepareVfioDevices(ctx, group.Devices.VfioDevices())
 			if err != nil {
-				return false, fmt.Errorf("error unpreparing VFIO devices: %w", err)
+				return nil, fmt.Errorf("error unpreparing VFIO devices: %w", err)
 			}
 		}
 
@@ -1265,11 +1288,9 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 					err := s.nvdevlib.deleteMigDevice(mig)
 					if err != nil {
 						klog.Warningf("Error deleting MIG device %s (UUID %s): %s", device.Mig.Device.DeviceName, mig.MigUUID, err)
-						return false, fmt.Errorf("failed to delete MIG device %s (UUID %s): %w", device.Mig.Device.DeviceName, mig.MigUUID, err)
+						return nil, fmt.Errorf("failed to delete MIG device %s (UUID %s): %w", device.Mig.Device.DeviceName, mig.MigUUID, err)
 					}
-					if s.clearDynamicMIGXIDTaint(device.Mig.Device.DeviceName) {
-						taintRemoved = true
-					}
+					destroyedMIGDevices = append(destroyedMIGDevices, device.Mig.Device.DeviceName)
 				} else {
 					klog.V(4).Infof("Unprepare: static MIG: noop (MIG %s)", device.Mig.Concrete.MigUUID)
 				}
@@ -1280,7 +1301,7 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 		if featuregates.Enabled(featuregates.MPSSupport) {
 			mpsControlDaemon := s.mpsManager.NewMpsControlDaemon(claimUID, group)
 			if err := mpsControlDaemon.Stop(ctx); err != nil {
-				return false, fmt.Errorf("error stopping MPS control daemon: %w", err)
+				return nil, fmt.Errorf("error stopping MPS control daemon: %w", err)
 			}
 		}
 		// Reset when time-slicing was applied at prepare (true), or when the
@@ -1306,14 +1327,14 @@ func (s *DeviceState) unprepareDevices(ctx context.Context, claimUID string, dev
 							klog.Warningf("Unprepare: skip resetting time-slice policy for GPU %s: %v", gpuUUID, err)
 							continue
 						}
-						return false, fmt.Errorf("error setting timeslice for GPU %s: %w", gpuUUID, err)
+						return nil, fmt.Errorf("error setting timeslice for GPU %s: %w", gpuUUID, err)
 					}
 				}
 			}
 		}
 
 	}
-	return taintRemoved, nil
+	return destroyedMIGDevices, nil
 }
 
 // unprepareVfioDevices rebinds each passthrough GPU from vfio-pci back to the
@@ -1428,6 +1449,32 @@ func (s *DeviceState) validateClaimCDIDeviceNodes(claim *resourceapi.ResourceCla
 		}
 	}
 	return nil
+}
+
+// resolveReusedMIGDevices verifies the checkpointed instances Prepare will
+// reuse and returns their live identities without changing the old claims.
+func (s *DeviceState) resolveReusedMIGDevices(claim *resourceapi.ResourceClaim, checkpoint *Checkpoint) (map[DeviceName]*MigLiveTuple, error) {
+	if claim.Status.Allocation == nil {
+		return nil, nil
+	}
+	reused := make(map[DeviceName]*MigLiveTuple)
+	for _, result := range claim.Status.Allocation.Devices.Results {
+		if result.Driver != DriverName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(result.Device)
+		if device == nil || device.Type() != MigDynamicDeviceType {
+			continue
+		}
+		if existing := s.getPreparedMigDevice(checkpoint, result.Device); existing != nil {
+			identity, err := s.nvdevlib.resolveMigDevice(device.MigDynamic, existing.Concrete)
+			if err != nil {
+				return nil, fmt.Errorf("cannot reuse checkpointed MIG device %s: %w", result.Device, err)
+			}
+			reused[result.Device] = identity
+		}
+	}
+	return reused, nil
 }
 
 func (s *DeviceState) applyConfig(ctx context.Context, config configapi.Interface, claim *resourceapi.ResourceClaim, results []*resourceapi.DeviceRequestAllocationResult, cp *Checkpoint) (*DeviceConfigState, error) {
@@ -1607,6 +1654,134 @@ func (s *DeviceState) gpuInfosFromPreparedClaim(results []resourceapi.DeviceRequ
 	return gpus
 }
 
+// isFabricPartitionAttribute reports whether name is one of the partitionN
+// attributes published for Fabric Manager partitions.
+func isFabricPartitionAttribute(name resourceapi.FullyQualifiedName) bool {
+	size, ok := strings.CutPrefix(string(name), DriverName+"/partition")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(size)
+	return err == nil && n > 0
+}
+
+// constraintAppliesToRequest reports whether constraint covers the request
+// named in an allocation result. Results of subrequests are named
+// <request>/<subrequest>, and a constraint naming only the main request
+// applies to all of its subrequests.
+func constraintAppliesToRequest(constraint resourceapi.DeviceConstraint, request string) bool {
+	if len(constraint.Requests) == 0 {
+		return true
+	}
+	mainRequest, _, _ := strings.Cut(request, "/")
+	return slices.Contains(constraint.Requests, request) || slices.Contains(constraint.Requests, mainRequest)
+}
+
+// celFabricPartitionAttribute matches a CEL read of a partitionN attribute,
+// as device.attributes["gpu.nvidia.com"].partitionN or
+// device.attributes["gpu.nvidia.com"]["partitionN"].
+var celFabricPartitionAttribute = `device\.attributes\[\s*["']` + regexp.QuoteMeta(DriverName) + `["']\s*\]` +
+	`\s*(?:\.\s*partition[1-9]\d*\b|\[\s*["']partition[1-9]\d*["']\s*\])`
+
+// celFabricPartitionPin loosely matches a CEL comparison that pins a device
+// to one partition ID, such as device.attributes["gpu.nvidia.com"].partition2 == 6.
+// It is a text match: the surrounding expression is not checked, so a
+// comparison under || or ! also matches.
+var celFabricPartitionPin = regexp.MustCompile(
+	celFabricPartitionAttribute + `\s*==\s*\d+\b|\b\d+\s*==\s*` + celFabricPartitionAttribute)
+
+// requestSelectors returns the selectors of the request named in an
+// allocation result, which is <request> or <request>/<subrequest>.
+func requestSelectors(claim *resourceapi.ResourceClaim, request string) []resourceapi.DeviceSelector {
+	mainRequest, subRequest, isSubRequest := strings.Cut(request, "/")
+	for _, r := range claim.Spec.Devices.Requests {
+		if r.Name != mainRequest {
+			continue
+		}
+		if !isSubRequest {
+			if r.Exactly != nil {
+				return r.Exactly.Selectors
+			}
+			return nil
+		}
+		for _, sub := range r.FirstAvailable {
+			if sub.Name == subRequest {
+				return sub.Selectors
+			}
+		}
+	}
+	return nil
+}
+
+// selectorsPinFabricPartition reports whether a CEL selector pins the
+// request's devices to one partition ID.
+func selectorsPinFabricPartition(selectors []resourceapi.DeviceSelector) bool {
+	for _, selector := range selectors {
+		if selector.CEL != nil && celFabricPartitionPin.MatchString(selector.CEL.Expression) {
+			return true
+		}
+	}
+	return false
+}
+
+// fabricPartitionRequested reports whether the claim constrains its full-GPU
+// and VFIO allocation results to one Fabric Manager partition, either with a
+// single partitionN matchAttribute constraint covering all of them, or with a
+// CEL selector pinning each of their requests to a partition ID. Requesting a
+// partition for only some of them is an error: the driver activates one
+// partition per claim, which must contain every full GPU and VFIO device in
+// the claim.
+func (s *DeviceState) fabricPartitionRequested(claim *resourceapi.ResourceClaim) (bool, error) {
+	var requests []string
+	for _, r := range claim.Status.Allocation.Devices.Results {
+		if r.Driver != DriverName {
+			continue
+		}
+		device := s.perGPUAllocatable.GetAllocatableDevice(r.Device)
+		if device == nil || (device.Type() != GpuDeviceType && device.Type() != VfioDeviceType) {
+			continue
+		}
+		requests = append(requests, r.Request)
+	}
+
+	var partitionConstraints []resourceapi.DeviceConstraint
+	for _, constraint := range claim.Spec.Devices.Constraints {
+		if constraint.MatchAttribute != nil && isFabricPartitionAttribute(*constraint.MatchAttribute) {
+			partitionConstraints = append(partitionConstraints, constraint)
+		}
+	}
+	for _, constraint := range partitionConstraints {
+		covered := 0
+		for _, request := range requests {
+			if constraintAppliesToRequest(constraint, request) {
+				covered++
+			}
+		}
+		if covered == len(requests) {
+			return true, nil
+		}
+	}
+
+	pinned, constrained := 0, 0
+	for _, request := range requests {
+		if selectorsPinFabricPartition(requestSelectors(claim, request)) {
+			pinned++
+		}
+		if slices.ContainsFunc(partitionConstraints, func(c resourceapi.DeviceConstraint) bool {
+			return constraintAppliesToRequest(c, request)
+		}) {
+			constrained++
+		}
+	}
+	if pinned == len(requests) {
+		return true, nil
+	}
+	if pinned > 0 || constrained > 0 {
+		return false, fmt.Errorf("a Fabric Manager partition must be requested for every full-GPU and VFIO request in the claim, with one %s/partitionN matchAttribute constraint or a CEL selector pinning each request to a partitionN value", DriverName)
+	}
+	return false, nil
+}
+
 // deactivateFabricPartition releases the FM partition formed by the physical
 // GPUs backing the claim's allocation results. It is a no-op when Fabric
 // Manager partitioning is disabled or when the claim has no allocation.
@@ -1628,9 +1803,12 @@ func (s *DeviceState) deactivateFabricPartition(claimUID string, pc *PreparedCla
 			}
 		}
 	}
+	// The checkpoint does not record the claim's constraints, so release
+	// whichever partition the allocated GPUs form. Claims without a partition
+	// constraint usually form none.
 	partitionID, err := s.resolveFabricPartition(gpus)
 	if err != nil {
-		klog.Warningf("%v; skipping partition deactivation", err)
+		klog.V(4).Infof("%v; skipping partition deactivation", err)
 		return nil
 	}
 	// DeactivatePartition is idempotent: an already-inactive partition is a
@@ -1671,8 +1849,10 @@ func (s *DeviceState) fabricManagerPartitioningEnabled() bool {
 }
 
 // activateFabricPartition activates the FM partition formed by the physical
-// GPUs backing the claim's allocation results. The caller must ensure
-// fabricManagerPartitioningEnabled() is true and that the claim is allocated.
+// GPUs backing the claim's allocation results, if the claim constrains those
+// GPUs to one partition with a partitionN matchAttribute constraint. The
+// caller must ensure fabricManagerPartitioningEnabled() is true and that the
+// claim is allocated.
 func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) error {
 	if isAdminAccess(claim.Status.Allocation.Devices.Results) {
 		return nil
@@ -1680,6 +1860,14 @@ func (s *DeviceState) activateFabricPartition(claim *resourceapi.ResourceClaim) 
 
 	gpus := s.gpuInfosFromPreparedClaim(claim.Status.Allocation.Devices.Results)
 	if len(gpus) == 0 {
+		return nil
+	}
+	requested, err := s.fabricPartitionRequested(claim)
+	if err != nil {
+		return fmt.Errorf("claim %s: %w", ResourceClaimToString(claim), err)
+	}
+	if !requested {
+		klog.V(4).Infof("Fabric Manager: claim %s has no partition constraint; skipping partition activation", ResourceClaimToString(claim))
 		return nil
 	}
 	partitionID, err := s.resolveFabricPartition(gpus)
@@ -1792,7 +1980,8 @@ func (s *DeviceState) requestedNonAdminDevices(claim *resourceapi.ResourceClaim)
 // groups, since a container receiving the whole claim could not use the others
 // through CUDA. A claim with MIG devices must use a single MPS group. Claims
 // with only full GPUs may still use several MPS groups, which only works if
-// each container references the requests of one group.
+// each container references the requests of one group. A node with Fabric
+// Manager partitioning enabled rejects every MPS claim.
 func (s *DeviceState) validateMpsClaim(claim *resourceapi.ResourceClaim) error {
 	configResultsMap, err := s.getConfigResultsMap(claim.Status.Allocation)
 	if err != nil {
@@ -1828,6 +2017,20 @@ func (s *DeviceState) validateMpsClaim(claim *resourceapi.ResourceClaim) error {
 
 	if mpsGroups == 0 {
 		return nil
+	}
+	// In shared NVSwitch mode (FABRIC_MODE=1), a GPU completes NVLink fabric
+	// registration only after a Fabric Manager partition containing it has been
+	// activated, so GPUs outside every active partition stay In Progress. The
+	// MPS control daemon runs privileged in the driver root, sees every GPU on
+	// the node regardless of CUDA_VISIBLE_DEVICES, and its CUDA initialization
+	// blocks on any GPU that has not registered. Activating the claim's own
+	// partition therefore does not make the daemon ready: it stays blocked for
+	// as long as any other GPU on the node is unregistered. Reject the claim
+	// here, before Prepare activates a partition or starts a daemon.
+
+	// TODO: remove this once MPS no longer blocks on GPUs outside CUDA_VISIBLE_DEVICES.
+	if s.fabricManagerPartitioningEnabled() {
+		return fmt.Errorf("MPS sharing is not supported when Fabric Manager partitioning is enabled (MPS requests: %v)", sortedUnique(mpsRequests))
 	}
 	if len(dynMigRequests) > 0 {
 		return fmt.Errorf("MPS sharing is not supported for dynamic MIG devices (requests: %v)", sortedUnique(dynMigRequests))
